@@ -1,144 +1,171 @@
-import logging
 import os
-import random
+import logging
+import threading
+import time
+from flask import Flask
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import (
-    ApplicationBuilder,
-    ContextTypes,
-    CommandHandler,
-)
-from telegram.error import TelegramError
+from telegram.ext import ApplicationBuilder, ContextTypes, CommandHandler, CallbackQueryHandler
+import requests
 
-# خواندن توکن از متغیر محیطی (Environment Variables) در رندر یا سیستم
-TOKEN = os.environ.get("TOKEN")
-
-# آیدی کانال عمومی (با @ یا آیدی عددی کانال خصوصی)
-CHANNEL_ID = "@proxydaily_ir"
-
+# تنظیمات لاگین
 logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    level=logging.INFO
 )
 
-# لیست سخنان بزرگان، شعرا و فلاسفه برای پایان بنر کانال
-QUOTES = [
-    "هرگاه گلی دیدی، به یاد آور که زیبایی ماندنی نیست. - حافظ",
-    "در راه عشق، عقل را جای ماندن نیست. - مولانا",
-    "انسان برای رنج کشیدن زاده شده است، نه برای آسایش. - داستایوفسکی",
-    "آزادی یعنی خواستنِ آنچه که مسئولیتش با توست. - سارتر",
-    "بزرگترین خوشبختی، دوست داشتن و دوست داشته شدن است. - ویکتور هوگو",
-    "زندگی بسیار ساده است، اما ما اصرار بر پیچیده کردن آن داریم. - کنفوسیوس",
-    "ما رنج می‌کشیم، زیرا رنج کشیدن بخشی از حقیقتِ بودن است. - تولستوی",
-    "حقیقت همیشه در سادگی یافت می‌شود، نه در پیچیدگی کلمات. - نیچه",
-]
+# دریافت متغیرهای محیطی
+TOKEN = os.environ.get("TOKEN")
+CHANNEL_ID = os.environ.get("CHANNEL_ID")
+PORT = int(os.environ.get("PORT", 10000))
 
+# راه‌اندازی وب‌سرور برای جلوگیری از خطای پورت رندر
+app = Flask(__name__)
+
+@app.route('/')
+def health_check():
+    return "Bot is running perfectly!"
+
+def start_server():
+    app.run(host='0.0.0.0', port=PORT)
 
 # تابع بررسی عضویت کاربر در کانال
-async def is_user_subscribed(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> bool:
+async def is_user_subscribed(bot, user_id):
     try:
-        member = await context.bot.get_chat_member(chat_id=CHANNEL_ID, user_id=user_id)
-        return member.status in ["member", "administrator", "creator"]
-    except TelegramError as e:
+        member = await bot.get_chat_member(chat_id=CHANNEL_ID, user_id=user_id)
+        return member.status in ['member', 'administrator', 'creator']
+    except Exception as e:
         logging.error(f"خطا در بررسی عضویت: {e}")
         return False
 
+# تابع تست سالم بودن پروکسی (این بخش را می‌توانید با API خود جایگزین کنید)
+def test_proxy(proxy_str):
+    try:
+        # فرض بر فرمت socks5://user:pass@ip:port یا http
+        proxies = {
+            'http': proxy_str,
+            'https': proxy_str
+        }
+        response = requests.get('https://www.google.com', proxies=proxies, timeout=5)
+        return response.status_code == 200
+    except:
+        return False
 
-# پیام خوش‌آمدگویی و بررسی شرط عضویت
+# دستور شروع
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    first_name = update.effective_user.first_name
-
-    channel_username = CHANNEL_ID.replace("@", "")
-    keyboard = [[InlineKeyboardButton("عضویت در کانال", url=f"https://t.me/{channel_username}")]]
-    reply_markup = InlineKeyboardMarkup(keyboard)
-
-    if await is_user_subscribed(context, user_id):
+    user = update.effective_user
+    bot = context.bot
+    
+    if not await is_user_subscribed(bot, user.id):
         await update.message.reply_text(
-            f"سلام {first_name} عزیز.\n"
-            f"عضویت شما تایید شد.\n\n"
-            f"برای دریافت کانفیگ‌های V2Ray و MTProto، از دستور /config استفاده کنید."
-        )
-    else:
-        await update.message.reply_text(
-            f"سلام {first_name} عزیز.\n"
-            f"برای استفاده از ربات و دریافت کانفیگ‌ها، ابتدا باید در کانال ما عضو باشید.\n\n"
-            f"پس از عضویت، دوباره همین‌جا دستور /start یا /config را بزنید.",
-            reply_markup=reply_markup,
-        )
-
-
-# ارسال کانفیگ‌های شخصی در پی‌وی (فقط برای اعضای کانال)
-async def send_configs(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-
-    if not await is_user_subscribed(context, user_id):
-        await update.message.reply_text(
-            "⛔️ ابتدا باید در کانال عضو شوید تا بتوانید کانفیگ‌ها را دریافت کنید."
+            "⚠️ برای استفاده از ربات، ابتدا باید در کانال ما عضو شوید.\n"
+            f"پس از عضویت مجدداً دستور /start را ارسال کنید."
         )
         return
 
-    # کانفیگ‌های نمونه؛ موارد تست‌شده و نهایی خودت را جایگزین کن
-    v2ray_config = "vless://uuid@ip:port?security=reality&sni=google.com&fp=chrome&type=grpc&serviceName=grpc#ProxyDaily"
-    mtproto_config = "tg://proxy?server=server_ip&port=443&secret=dd00000000000000000000000000000000"
-
     await update.message.reply_text(
-        f"✅ عضویت شما تایید شد. این کانفیگ‌ها مخصوص شماست:\n\n"
-        f"📱 **کانفیگ V2Ray:**\n`{v2ray_config}`\n\n"
-        f"🚀 **کانفیگ MTProto:**\n`{mtproto_config}`",
-        parse_mode="Markdown",
+        "سلام! خوش آمدید.\n"
+        "شما عضو کانال هستید و دسترسی شما تأیید شد.\n\n"
+        "دستورات موجود:\n"
+        "/get_proxy - دریافت پروکسی سالم\n"
+        "/get_config - دریافت کانفیگ اختصاصی"
     )
 
+# دستور دریافت پروکسی
+async def get_proxy(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    bot = context.bot
+    
+    if not await is_user_subscribed(bot, user.id):
+        await update.message.reply_text("⛔ ابتدا باید در کانال عضو شوید.")
+        return
 
-# تابع دریافت پروکسی‌های سالم (منطق جستجو و تست شما اینجا قرار می‌گیرد)
-def get_working_proxies():
-    return [
-        "mtproto://proxy1_ip:port?secret=your_secret_1",
-        "mtproto://proxy2_ip:port?secret=your_secret_2",
-        "mtproto://proxy3_ip:port?secret=your_secret_3",
+    # در اینجا لیست پروکسی‌های خود را قرار دهید یا از دیتابیس بخوانید
+    # این یک نمونه است
+    sample_proxies = [
+        "socks5://127.0.0.1:1080", 
+        "http://127.0.0.1:8080"
     ]
+    
+    found_proxy = None
+    for p in sample_proxies:
+        if test_proxy(p):
+            found_proxy = p
+            break
+            
+    if found_proxy:
+        await update.message.reply_text(f"✅ پروکسی سالم:\n`{found_proxy}`", parse_mode='Markdown')
+    else:
+        await update.message.reply_text("❌ در حال حاضر پروکسی سالمی یافت نشد. لطفاً بعداً تلاش کنید.")
 
+# دستور دریافت کانفیک (فقط در چت شخصی تحویل داده می‌شود)
+async def get_config(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    bot = context.bot
+    
+    if not await is_user_subscribed(bot, user.id):
+        await update.message.reply_text("⛔ ابتدا باید در کانال عضو شوید.")
+        return
 
-# تابع زمان‌بندی شده برای ارسال پروکسی به کانال
-async def post_proxies_to_channel(context: ContextTypes.DEFAULT_TYPE):
-    working_proxies = get_working_proxies()
+    # تولید یا فراخوانی کانفیگ
+    # این یک نمونه است
+    sample_config = "vless://uuid@ip:port?security=reality&sni=google.com&fp=chrome&type=grpc&serviceName=grpc#MyConfig"
+    
+    await update.message.reply_text(
+        "⚡ کانفیگ اختصاصی شما آماده است:\n\n"
+        f"`{sample_config}`\n\n"
+        "⚠️ برای کپی کردن روی متن ضربه بزنید.",
+        parse_mode='Markdown'
+    )
 
-    if working_proxies:
-        quote = random.choice(QUOTES)
+# تابع زمان‌بندی برای ارسال پروکسی به کانال
+async def scheduled_proxy_sender(context: ContextTypes.DEFAULT_TYPE):
+    bot = context.bot
+    # در اینجا منطق پیدا کردن و تست پروکسی را پیاده کنید
+    proxy_text = "🟢 *پروکسی پرسرعت جدید*\n\nسالم تست شده ✅\n\n`socks5://example.com:1080`\n\n💡 _« زندگی زیباتر می‌شود، وقتی باور کنی هر روز شانس شروعی دوباره است.»_\n\n@YourChannel"
+    
+    keyboard = [
+        [
+            InlineKeyboardButton("👍 کار کرد", callback_data="working"),
+            InlineKeyboardButton("👎 کار نکرد", callback_data="not_working")
+        ]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    
+    try:
+        await bot.send_message(chat_id=CHANNEL_ID, text=proxy_text, reply_markup=reply_markup, parse_mode='Markdown')
+    except Exception as e:
+        logging.error(f"خطا در ارسال پست زمان‌بندی شده: {e}")
 
-        text_to_send = (
-            f"⚡️ پروکسی‌های سالم و تست شده\n"
-            f"🔹 بدون قطعی و با سرعت بالا\n\n"
-            + "\n".join([f"🔸 `{p}`" for p in working_proxies])
-            + f"\n\n✨ {quote}"
-        )
+# مدیریت نظرسنجی‌ها
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer() # حذف حالت لودینگ دکمه
+    
+    if query.data == "working":
+        await query.edit_message_text(text=query.message.text + "\n\n✔️ فیدبک شما ثبت شد: پروکسی سالم است.", parse_mode='Markdown')
+    elif query.data == "not_working":
+        await query.edit_message_text(text=query.message.text + "\n\n❌ فیدبک شما ثبت شد: پروکسی خراب است.", parse_mode='Markdown')
 
-        try:
-            await context.bot.send_message(
-                chat_id=CHANNEL_ID,
-                text=text_to_send,
-                parse_mode="Markdown",
-                disable_web_page_preview=True,
-            )
-        except Exception as e:
-            logging.error(f"خطا در ارسال به کانال: {e}")
+if __name__ == '__main__':
+    # اجرای وب‌سرور در ترد جداگانه
+    server_thread = threading.Thread(target=start_server)
+    server_thread.daemon = True
+    server_thread.start()
 
+    # ساخت و راه‌اندازی ربات
+    try:
+        application = ApplicationBuilder().token(TOKEN).build()
+        
+        application.add_handler(CommandHandler("start", start))
+        application.add_handler(CommandHandler("get_proxy", get_proxy))
+        application.add_handler(CommandHandler("get_config", get_config))
+        application.add_handler(CallbackQueryHandler(button_handler))
 
-def main():
-    if not TOKEN:
-        raise ValueError("متغیر محیطی TOKEN تنظیم نشده است! آن را در Environment رندر وارد کنید.")
+        # تنظیم زمان‌بندی ارسال پروکسی به کانال (مثلاً هر 3 ساعت = 10800 ثانیه)
+        job_queue = application.job_queue
+        job_queue.run_repeating(scheduled_proxy_sender, interval=1080800, first=10)
 
-    application = ApplicationBuilder().token(TOKEN).build()
-
-    # هندلرها
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("config", send_configs))
-
-    # زمان‌بندی ارسال پروکسی به کانال (هر ۲ ساعت یک‌بار - ۷۲۰۰ ثانیه)
-    job_queue = application.job_queue
-    job_queue.run_repeating(post_proxies_to_channel, interval=7200, first=30)
-
-    application.run_polling()
-
-
-if __name__ == "__main__":
-    main()
+        logging.info("ربات با موفقیت راه‌اندازی شد.")
+        application.run_polling()
+    except Exception as e:
+        logging.critical(f"خطای بحرانی در اجرای ربات: {e}")
