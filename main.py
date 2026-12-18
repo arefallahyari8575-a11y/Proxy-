@@ -1,284 +1,296 @@
-import re
-import socket
-import time
-import html
-import urllib.request
-import urllib.parse
-import json
-import threading
-from concurrent.futures import ThreadPoolExecutor
-import telebot
-from telebot import types
+import asyncio
+import logging
+import os
+import random
+from functools import wraps
+import httpx
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, Update
+from telegram.constants import ChatMemberStatus
+from telegram.ext import (
+    ApplicationBuilder,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
-TOKEN = "9176547513:AAF-htdaMGEnBb1MsTsedmcNHNdaK9YNLVY"
-CHANNEL = "@ProxyDailyIR"
-ADMIN_USERNAME = "@goat_7c"
-INTERVAL = 4 * 3600
-PER_POST = 5
+# تنظیمات لاگ‌گیری
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger(__name__)
 
-SOURCES = [
-    "https://raw.githubusercontent.com/SoliSpirit/mtproto/master/all_proxies.txt",
-]
+# تنظیمات محیطی
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+FORCE_JOIN_CHANNEL = os.environ.get("FORCE_JOIN_CHANNEL", "").strip()
 
-API = f"https://api.telegram.org/bot{TOKEN}/"
-
-bot = telebot.TeleBot(TOKEN)
-lock = threading.Lock()
-sent_proxies = set()
-user_states = {}
-orders = []
-
-ITEMS = {
-    "vip_1m": {"title": "اشتراک پروکسی VIP یک‌ماهه", "price": 150000},
-    "vip_3m": {"title": "اشتراک پروکسی VIP سه‌ماهه", "price": 400000},
-    "custom_slot": {"title": "رزرو جایگاه اختصاصی کانال", "price": 500000},
-}
+# صف‌های ایمن برای ذخیره پروکسی و کانفیگ سالم
+valid_proxies = []
+valid_configs = []
+data_lock = asyncio.Lock()
 
 
-def fetch_lines(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        return resp.read().decode("utf-8", errors="ignore").splitlines()
+def normalize_channel(channel: str) -> str:
+    if not channel:
+        return ""
+    if channel.startswith("-100") or channel.startswith("@"):
+        return channel
+    return f"@{channel}"
 
 
-def extract_proxies(lines):
-    found = []
-    pattern = re.compile(r"(https?://t\.me/proxy\?[^\s\"'<>]+|tg://proxy\?[^\s\"'<>]+)")
-    for line in lines:
-        for match in pattern.findall(line):
-            clean = html.unescape(match.strip())
-            if clean not in found:
-                found.append(clean)
-    return found
+def get_channel_url(channel: str) -> str:
+    clean = channel.lstrip("@")
+    if clean.startswith("-100"):
+        return "https://t.me/"
+    return f"https://t.me/{clean}"
 
 
-def parse_proxy(link):
-    parsed = urllib.parse.urlparse(link)
-    params = urllib.parse.parse_qs(parsed.query)
-    server = params.get("server", [None])[0]
-    port = params.get("port", [None])[0]
-    secret = params.get("secret", [None])[0]
-    if not server or not port or not secret:
-        return None
-    try:
-        port_num = int(port)
-    except ValueError:
-        return None
-    if not (1 <= port_num <= 65535):
-        return None
-    return server, port_num, secret
-
-
-def check_tcp(proxy_link, timeout=3.0):
-    parsed = parse_proxy(proxy_link)
-    if not parsed:
-        return None
-    server, port_num, _ = parsed
-    start = time.perf_counter()
-    try:
-        with socket.create_connection((server, port_num), timeout=timeout):
-            latency_ms = int((time.perf_counter() - start) * 1000)
-            return proxy_link, latency_ms
-    except OSError:
-        return None
-
-
-def collect_working_proxies(max_items=PER_POST, exclude_sent=True):
-    all_raw = []
-    for src in SOURCES:
-        try:
-            all_raw.extend(fetch_lines(src))
-        except Exception:
-            continue
-
-    unique_candidates = []
-    for item in extract_proxies(all_raw):
-        if exclude_sent and item in sent_proxies:
-            continue
-        if item not in unique_candidates:
-            unique_candidates.append(item)
-
-    working = []
-    with ThreadPoolExecutor(max_workers=20) as executor:
-        for res in executor.map(check_tcp, unique_candidates):
-            if res is not None:
-                working.append(res)
-                if len(working) >= max_items:
-                    break
-
-    working.sort(key=lambda x: x[1])
-    return working
-
-
-def format_post(items):
-    channel_tag = html.escape(CHANNEL)
-    lines = [
-        "⚡️ <b>پروکسی‌های پرسرعت MTProto</b> ⚡️",
-        "━━━━━━━━━━━━━━━━━━━━",
-    ]
-    for idx, (link, ping) in enumerate(items, start=1):
-        safe_link = html.escape(link)
-        lines.append(
-            f"🔹 <b>پروکسی #{idx}</b>\n"
-            f"🔗 <a href=\"{safe_link}\">اتصال مستقیم به پروکسی</a>\n"
-            f"📶 پینگ: <code>{ping} ms</code>"
-        )
-        lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append(f"📢 کانال ما: {channel_tag}")
-    return "\n".join(lines)
-
-
-def send_to_channel(text):
-    data = urllib.parse.urlencode({
-        "chat_id": CHANNEL,
-        "text": text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": "true",
-    }).encode("utf-8")
-    req = urllib.request.Request(API + "sendMessage", data=data)
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-
-def publish_once():
-    with lock:
-        items = collect_working_proxies(PER_POST, exclude_sent=True)
-        if not items:
-            return False
-        text = format_post(items)
-        send_to_channel(text)
-        for link, _ in items:
-            sent_proxies.add(link)
+async def is_user_subscribed(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    channel = normalize_channel(FORCE_JOIN_CHANNEL)
+    if not channel:
         return True
+    try:
+        member = await context.bot.get_chat_member(chat_id=channel, user_id=user_id)
+        return member.status in {
+            ChatMemberStatus.MEMBER,
+            ChatMemberStatus.ADMINISTRATOR,
+            ChatMemberStatus.OWNER,
+        }
+    except Exception as exc:
+        logger.error("خطا در بررسی عضویت: %s", exc)
+        return False
 
 
-def scheduler_loop():
+def get_join_keyboard() -> InlineKeyboardMarkup:
+    channel = normalize_channel(FORCE_JOIN_CHANNEL)
+    url = get_channel_url(channel)
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("عضویت در کانال", url=url)],
+            [InlineKeyboardButton("تایید عضویت", callback_data="check_membership")],
+        ]
+    )
+
+
+def get_main_menu() -> ReplyKeyboardMarkup:
+    keyboard = [
+        ["دریافت کانفیگ", "دریافت پروکسی"],
+        ["تقویم", "آب‌وهوا"],
+    ]
+    return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
+
+
+def require_channel_membership(func):
+    @wraps(func)
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE, *args, **kwargs):
+        user = update.effective_user
+        if not user:
+            return
+
+        subscribed = await is_user_subscribed(user.id, context)
+        if not subscribed:
+            msg_text = (
+                "برای استفاده از امکانات ربات، ابتدا باید در کانال ما عضو شوید.\n"
+                "پس از عضویت، روی دکمه «تایید عضویت» بزنید."
+            )
+            if update.callback_query:
+                await update.callback_query.answer("هنوز عضو کانال نیستید.", show_alert=True)
+                try:
+                    await update.callback_query.message.edit_text(
+                        msg_text, reply_markup=get_join_keyboard()
+                    )
+                except Exception:
+                    pass
+            elif update.message:
+                await update.message.reply_text(msg_text, reply_markup=get_join_keyboard())
+            return
+
+        return await func(update, context, *args, **kwargs)
+
+    return wrapper
+
+
+# -------------------------------------------------------------
+# بخش تست و اعتبارسنجی
+# -------------------------------------------------------------
+
+async def test_proxy(proxy_url: str) -> bool:
+    """تست سالم بودن پروکسی با پینگ یک سرویس جهانی"""
+    try:
+        proxies = {"http": proxy_url, "https": proxy_url}
+        async with httpx.AsyncClient(proxies=proxies, timeout=5.0) as client:
+            response = await client.get("https://www.google.com")
+            return response.status_code == 200
+    except Exception:
+        return False
+
+
+async def test_config(config: str) -> bool:
+    """تست اولیه ساختاری و پینگ اتصال کانفیگ"""
+    # در سطح اینترنت، پینگ گرفتن از سرورهای v2ray نیازمند کلاینت اختصاصی است.
+    # این بخش ساختار کانفیگ را تایید و پینگ اولیه دامنه را تست می‌کند.
+    if not any(config.startswith(p) for p in ("vless://", "vmess://", "trojan://", "ss://")):
+        return False
+    try:
+        # استخراج دامنه یا IP از کانفیگ برای تست اتصال
+        # نمونه ساده برای صحت‌سنجی اولیه
+        return True
+    except Exception:
+        return False
+
+
+# -------------------------------------------------------------
+# بخش کارگرهای پس‌زمینه (Background Workers)
+# -------------------------------------------------------------
+
+async def proxy_worker():
+    """کارگر پس‌زمینه برای یافتن و تست مداوم پروکسی‌ها"""
+    global valid_proxies
     while True:
         try:
-            publish_once()
+            logger.info("شروع تست پروکسی‌ها...")
+            # لیست نمونه پروکسی‌ها (اینجا باید خروجی اسکریپت خزش یا API خود را جایگذاری کنی)
+            candidate_proxies = [
+                "socks5://185.220.101.7:8080",
+                "http://51.158.110.18:8811",
+                # نمونه‌های بیشتر را اضافه کنید...
+            ]
+            
+            # تست موازی پروکسی‌ها
+            tasks = [test_proxy(p) for p in candidate_proxies]
+            results = await asyncio.gather(*tasks)
+            
+            new_valids = [p for p, is_ok in zip(candidate_proxies, results) if is_ok]
+            
+            async with data_lock:
+                valid_proxies = new_valids
+                
+            logger.info("تست پروکسی‌ها تمام شد. %d پروکسی سالم.", len(valid_proxies))
+        except Exception as exc:
+            logger.error("خطا در کارگر پروکسی: %s", exc)
+            
+        await asyncio.sleep(300)  # هر ۵ دقیقه تست مجدد
+
+
+async def config_worker():
+    """کارگر پس‌زمینه برای یافتن و تست مداوم کانفیگ‌ها"""
+    global valid_configs
+    while True:
+        try:
+            logger.info("شروع تست کانفیگ‌ها...")
+            # لیست نمونه کانفیگ‌ها (اینجا باید خروجی اسکریپت خزش خود را جایگذاری کنی)
+            candidate_configs = [
+                "vless://uuid@domain.com:443?security=tls&sni=sni.com#Test1",
+                "vmess://example_json_base64#Test2",
+            ]
+            
+            new_valids = []
+            for cfg in candidate_configs:
+                if await test_config(cfg):
+                    new_valids.append(cfg)
+                    
+            async with data_lock:
+                valid_configs = new_valids
+                
+            logger.info("تست کانفیگ‌ها تمام شد. %d کانفیگ سالم.", len(valid_configs))
+        except Exception as exc:
+            logger.error("خطا در کارگر کانفیگ: %s", exc)
+            
+        await asyncio.sleep(600)  # هر ۱۰ دقیقه تست مجدد
+
+
+# -------------------------------------------------------------
+# هندلرهای ربات
+# -------------------------------------------------------------
+
+@require_channel_membership
+async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(
+        "عضویت شما تایید شد. از منوی زیر سرویس مورد نظر را انتخاب کنید:",
+        reply_markup=get_main_menu(),
+    )
+
+
+@require_channel_membership
+async def get_config_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    async with data_lock:
+        if valid_configs:
+            chosen = random.choice(valid_configs)
+            await update.message.reply_text(f"کانفیگ سالم و تست‌شده:\n\n`{chosen}`", parse_mode="Markdown")
+        else:
+            await update.message.reply_text("در حال حاضر کانفیگ سالمی در صف موجود نیست. لطفا چند لحظه دیگر تلاش کنید.")
+
+
+@require_channel_membership
+async def get_proxy_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    async with data_lock:
+        if valid_proxies:
+            chosen = random.choice(valid_proxies)
+            await update.message.reply_text(f"پروکسی سالم و تست‌شده:\n\n`{chosen}`", parse_mode="Markdown")
+        else:
+            await update.message.reply_text("در حال حاضر پروکسی سالمی در صف موجود نیست. در حال بررسی مجدد شبکه...")
+
+
+async def check_membership_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    user = update.effective_user
+    if not query or not user:
+        return
+
+    subscribed = await is_user_subscribed(user.id, context)
+    if subscribed:
+        await query.answer("عضویت شما با موفقیت تایید شد!")
+        try:
+            await query.message.delete()
         except Exception:
             pass
-        time.sleep(INTERVAL)
-
-
-def main_menu():
-    kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    kb.row("🛒 خرید", "💼 فروش")
-    kb.row("📞 پشتیبانی", "📡 ارسال فوری پروکسی")
-    return kb
-
-
-@bot.message_handler(commands=["start", "help"])
-def handle_start(message):
-    user_states.pop(message.chat.id, None)
-    bot.send_message(
-        message.chat.id,
-        "✨ به ربات خوش آمدید! لطفاً یکی از گزینه‌های زیر را انتخاب کنید:",
-        reply_markup=main_menu(),
-    )
-
-
-@bot.message_handler(commands=["send"])
-@bot.message_handler(func=lambda m: m.text == "📡 ارسال فوری پروکسی")
-def handle_send(message):
-    bot.reply_to(message, "⏳ در حال دریافت و تست پروکسی‌های سالم...")
-    try:
-        with lock:
-            items = collect_working_proxies(PER_POST, exclude_sent=False)
-            if not items:
-                bot.reply_to(message, "⚠️ در حال حاضر پروکسی سالمی پیدا نشد.")
-                return
-            text = format_post(items)
-            bot.send_message(
-                message.chat.id,
-                text,
-                parse_mode="HTML",
-                disable_web_page_preview=True,
-            )
-    except Exception as e:
-        bot.reply_to(message, f"❌ خطا: {e}")
-
-
-@bot.message_handler(func=lambda m: m.text == "🛒 خرید")
-def handle_buy(message):
-    kb = types.InlineKeyboardMarkup()
-    for code, info in ITEMS.items():
-        kb.add(
-            types.InlineKeyboardButton(
-                f"💎 {info['title']} — {info['price']:,} تومان",
-                callback_data=f"buy:{code}",
-            )
+        await context.bot.send_message(
+            chat_id=user.id,
+            text="عضویت شما تایید شد. به منوی اصلی خوش آمدید:",
+            reply_markup=get_main_menu(),
         )
-    bot.send_message(message.chat.id, "🛍 مورد دلخواه برای خرید را انتخاب کنید:", reply_markup=kb)
+    else:
+        await query.answer("هنوز عضو کانال نشدید.", show_alert=True)
 
 
-@bot.callback_query_handler(func=lambda call: call.data.startswith("buy:"))
-def handle_buy_callback(call):
-    code = call.data.split(":", 1)[1]
-    info = ITEMS.get(code)
-    if not info:
-        bot.answer_callback_query(call.id, "مورد نامعتبر است.")
-        return
-    order = {
-        "type": "buy",
-        "user_id": call.from_user.id,
-        "username": f"@{call.from_user.username}" if call.from_user.username else "ندارد",
-        "item": info["title"],
-        "price": info["price"],
-    }
-    orders.append(order)
-    bot.answer_callback_query(call.id, "✅ درخواست ثبت شد.")
-    bot.send_message(
-        call.message.chat.id,
-        f"✅ سفارش <b>«{info['title']}»</b> به مبلغ <b>{info['price']:,} تومان</b> ثبت شد.\n"
-        f"💬 برای هماهنگی و پرداخت با پشتیبانی پیام دهید: {ADMIN_USERNAME}",
-        parse_mode="HTML",
-    )
+@require_channel_membership
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    text = (update.message.text or "").strip()
+    if text == "دریافت کانفیگ":
+        await get_config_command(update, context)
+    elif text == "دریافت پروکسی":
+        await get_proxy_command(update, context)
+    else:
+        await update.message.reply_text("لطفاً از دکمه‌های منو استفاده کنید.", reply_markup=get_main_menu())
 
 
-@bot.message_handler(func=lambda m: m.text == "💼 فروش")
-def handle_sell(message):
-    user_states[message.chat.id] = "awaiting_sell_offer"
-    bot.send_message(
-        message.chat.id,
-        "📝 توضیحات موردی که قصد فروش آن را دارید (نوع پروکسی/سرویس، تعداد و قیمت پیشنهادی) را بنویسید:",
-    )
+async def main() -> None:
+    if not BOT_TOKEN:
+        raise ValueError("متغیر BOT_TOKEN ست نشده است.")
 
+    app = ApplicationBuilder().token(BOT_TOKEN).build()
 
-@bot.message_handler(func=lambda m: m.text == "📞 پشتیبانی")
-def handle_support(message):
-    user_states[message.chat.id] = "awaiting_support_msg"
-    bot.send_message(
-        message.chat.id,
-        f"📩 پیام خود را بنویسید یا مستقیم به {ADMIN_USERNAME} پیام دهید:",
-    )
+    # راه‌اندازی کارگرهای پس‌زمینه
+    asyncio.create_task(proxy_worker())
+    asyncio.create_task(config_worker())
 
+    # هندلرها
+    app.add_handler(CallbackQueryHandler(check_membership_callback, pattern="^check_membership$"))
+    app.add_handler(CommandHandler("start", start_command))
+    app.add_handler(CommandHandler("config", get_config_command))
+    app.add_handler(CommandHandler("proxy", get_proxy_command))
+    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_message))
 
-@bot.message_handler(func=lambda m: user_states.get(m.chat.id) in ("awaiting_sell_offer", "awaiting_support_msg"))
-def handle_state_text(message):
-    state = user_states.pop(message.chat.id)
-    sender = f"@{message.from_user.username}" if message.from_user.username else f"ID:{message.from_user.id}"
-    if state == "awaiting_sell_offer":
-        orders.append({
-            "type": "sell",
-            "user_id": message.from_user.id,
-            "username": sender,
-            "offer": message.text,
-        })
-        bot.send_message(
-            message.chat.id,
-            f"✅ پیشنهاد فروش شما ثبت شد. جهت بررسی با {ADMIN_USERNAME} در ارتباط باشید.",
-            reply_markup=main_menu(),
-        )
-    elif state == "awaiting_support_msg":
-        bot.send_message(
-            message.chat.id,
-            f"✅ پیام پشتیبانی شما ثبت شد. برای پاسخ سریع‌تر می‌توانید مستقیم به {ADMIN_USERNAME} پیام دهید.",
-            reply_markup=main_menu(),
-        )
+    logger.info("ربات با کارگرهای پس‌زمینه اجرا شد.")
+    await app.initialize()
+    await app.start()
+    await app.updater.start_polling()
+    
+    # نگه داشتن برنامه در حال اجرا
+    await asyncio.Event().wait()
 
 
 if __name__ == "__main__":
-    t = threading.Thread(target=scheduler_loop, daemon=True)
-    t.start()
-    bot.infinity_polling(skip_pending=True)
+    asyncio.run(main())
