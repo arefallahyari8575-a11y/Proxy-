@@ -20,7 +20,7 @@ logging.basicConfig(
 
 # دریافت متغیرهای محیطی از رندر
 TOKEN = os.environ.get("TOKEN")
-CHANNEL_ID = os.environ.get("@ProxyDailyIR")
+CHANNEL_ID = os.environ.get("CHANNEL_ID")
 PORT = int(os.environ.get("PORT", 10000))
 
 # راه‌اندازی وب‌سرور برای جلوگیری از خطای پورت رندر
