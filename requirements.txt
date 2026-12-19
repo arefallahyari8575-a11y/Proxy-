@@ -1,3 +1,3 @@
-python-telegram-bot[job-queue]
-flask
+python-telegram-bot[job-queue]>=21.0
+flask>=3.0.0
 requests
