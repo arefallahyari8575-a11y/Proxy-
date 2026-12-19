@@ -20,10 +20,13 @@ from telegram.ext import (
     filters,
 )
 
+# تنظیم لاگ خوانا و کاهش لاگ‌های اضافه کتابخانه‌های جانبی
 logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    format="%(asctime)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("werkzeug").setLevel(logging.ERROR)
 
 TOKEN = (os.environ.get("TOKEN") or "").strip()
 CHANNEL_ID = (os.environ.get("CHANNEL_ID") or "").strip()
@@ -57,16 +60,16 @@ DEFAULT_CONFIG_SOURCES = [
     "https://raw.githubusercontent.com/ALIILAPRO/v2rayNG-Config/main/sub.txt",
 ]
 
-app = Flask(__name__)
+flask_app = Flask(__name__)
 
 
-@app.route("/")
+@flask_app.route("/")
 def health_check():
-    return "Bot is running perfectly!"
+    return "OK", 200
 
 
-def start_server():
-    app.run(host="0.0.0.0", port=PORT, use_reloader=False)
+def run_flask_server():
+    flask_app.run(host="0.0.0.0", port=PORT, use_reloader=False, threaded=True)
 
 
 def parse_env_items(raw_text: str) -> list[str]:
@@ -102,7 +105,7 @@ def format_channel_handle(channel_id: str) -> str:
     return value if value.startswith("@") else f"@{value}"
 
 
-def fetch_url_text_sync(url: str, timeout: float = 8.0) -> str:
+def fetch_url_text_sync(url: str, timeout: float = 7.0) -> str:
     req = urllib.request.Request(
         url,
         headers={
@@ -170,7 +173,7 @@ async def fetch_pool_from_sources(sources: list[str], kind: str) -> tuple[list[s
 
     for url in sources:
         try:
-            text = await asyncio.to_thread(fetch_url_text_sync, url, 8.0)
+            text = await asyncio.to_thread(fetch_url_text_sync, url, 7.0)
             items = (
                 extract_proxies_from_text(text)
                 if kind == "proxy"
@@ -179,9 +182,8 @@ async def fetch_pool_from_sources(sources: list[str], kind: str) -> tuple[list[s
             if items:
                 active_sources += 1
                 collected.extend(items)
-            logging.info(f"منبع [{kind}] {url}: {len(items)} مورد استخراج شد.")
-        except Exception as e:
-            logging.debug(f"نادیده گرفتن منبع ناموفق {url}: {e}")
+        except Exception:
+            continue
 
     unique_items = list(dict.fromkeys(collected))
     return unique_items, active_sources
@@ -225,7 +227,7 @@ def extract_host_port(entry: str) -> tuple[str | None, int | None]:
     return None, None
 
 
-def tcp_check_sync(host: str, port: int, timeout: float = 1.5) -> bool:
+def tcp_check_sync(host: str, port: int, timeout: float = 1.4) -> bool:
     try:
         with socket.create_connection((host, port), timeout=timeout):
             return True
@@ -304,6 +306,7 @@ QUOTES = [
     "حقیقت همیشه در سادگی یافت می‌شود،\nنه در پیچیدگی کلمات.",
     "گاهی سکوت، بلندترین و صادقانه‌ترین پاسخِ یک دلِ خسته است.",
     "طلوع هر روز یعنی فرصتی تازه برای شروع دوباره، حتی اگر دیروز سخت گذشته باشد.",
+    "درختان تنومند نیز روزی دانه‌های کوچکی بوده‌اند که تسلیم تاریکی خاک نشدند.",
 ]
 
 PHOTO_URLS = parse_env_items(ENV_PHOTO_URLS) or [
@@ -311,6 +314,7 @@ PHOTO_URLS = parse_env_items(ENV_PHOTO_URLS) or [
     "https://images.unsplash.com/photo-1507525428034-b723cf961d3e?w=800",
     "https://images.unsplash.com/photo-1506744038136-46273834b3fb?w=800",
     "https://images.unsplash.com/photo-1469474968028-56623f02e42e?w=800",
+    "https://images.unsplash.com/photo-1470071459604-3b5ec3a7fe05?w=800",
 ]
 
 SOURCE_CACHE = {
@@ -350,7 +354,7 @@ async def pick_unique_healthy_items(
     bucket: str,
     pool: list[str],
     limit: int,
-    max_checks: int = 80,
+    max_checks: int = 70,
     concurrency: int = 20,
 ) -> list[str]:
     if not pool:
@@ -380,7 +384,7 @@ async def pick_unique_healthy_items(
         async with semaphore:
             if stop_event.is_set():
                 return
-            ok = await asyncio.to_thread(tcp_check_sync, host, port, 1.5)
+            ok = await asyncio.to_thread(tcp_check_sync, host, port, 1.4)
             if ok and not stop_event.is_set():
                 healthy.append(candidate)
                 if len(healthy) >= limit:
@@ -420,13 +424,16 @@ async def refresh_source_cache(force: bool = False):
             SOURCE_CACHE["configs"] = configs
             SOURCE_CACHE["active_config_sources"] = active_c
         SOURCE_CACHE["last_updated"] = time.time()
+        logging.info(
+            f"کش منابع به‌روز شد | پروکسی: {len(SOURCE_CACHE['proxies'])} | کانفیگ: {len(SOURCE_CACHE['configs'])}"
+        )
 
 
 async def background_cache_updater(context: ContextTypes.DEFAULT_TYPE):
     try:
         await refresh_source_cache(force=True)
     except Exception as e:
-        logging.error(f"خطا در به‌روزرسانی پس‌زمینه منابع: {e}")
+        logging.error(f"خطا در به‌روزرسانی پس‌زمینه: {e}")
 
 
 def build_user_keyboard(user_id: int) -> ReplyKeyboardMarkup:
@@ -446,8 +453,8 @@ async def is_user_subscribed(bot, user_id: int) -> bool:
         member = await bot.get_chat_member(chat_id=CHANNEL_ID, user_id=user_id)
         return member.status in ["member", "administrator", "creator"]
     except Exception as e:
-        logging.error(f"خطا در بررسی عضویت: {e}")
-        return False
+        logging.warning(f"بررسی عضویت ناموفق بود (اجازه دسترسی موقت): {e}")
+        return True
 
 
 async def get_fresh_proxies(fallback_list: list[str], limit: int) -> list[str]:
@@ -465,9 +472,13 @@ async def get_fresh_configs(limit: int) -> list[str]:
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.effective_user:
+        return
+
     user = update.effective_user
     bot = context.bot
     kb = build_user_keyboard(user.id)
+    logging.info(f"درخواست /start از کاربر {user.id}")
 
     if not await is_user_subscribed(bot, user.id):
         handle = format_channel_handle(CHANNEL_ID)
@@ -481,13 +492,16 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(
         "سلام! خوش آمدید.\n"
-        "عضویت شما تأیید شد. از دکمه‌های زیر در پایین صفحه استفاده کنید:",
+        "ربات آماده است؛ از دکمه‌های زیر استفاده کنید:",
         reply_markup=kb,
     )
 
 
 async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = update.message.text
+    if not update.message or not update.effective_user:
+        return
+
+    text = (update.message.text or "").strip()
     user = update.effective_user
     bot = context.bot
     kb = build_user_keyboard(user.id)
@@ -500,8 +514,8 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if text == "⚡ دریافت پروکسی اختصاصی":
-        await update.message.reply_text(
-            "⏳ در حال جستجو و انتخاب پروکسی‌های جدید و سالم...",
+        status_msg = await update.message.reply_text(
+            "⏳ در حال انتخاب پروکسی‌های جدید و تست اتصال...",
             reply_markup=kb,
         )
         selected_proxies = await get_fresh_proxies(BOT_PROXIES, limit=4)
@@ -511,16 +525,22 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         footer = f"\n\n🔥 {handle}" if handle.startswith("@") else ""
 
         response_text = f"{quote}\n\n{proxies_block}{footer}"
-        await update.message.reply_text(
-            response_text,
-            reply_markup=kb,
-            parse_mode="Markdown",
-            disable_web_page_preview=True,
-        )
+        try:
+            await status_msg.edit_text(
+                response_text,
+                parse_mode="Markdown",
+                disable_web_page_preview=True,
+            )
+        except Exception:
+            await update.message.reply_text(
+                response_text,
+                reply_markup=kb,
+                disable_web_page_preview=True,
+            )
 
     elif text == "🔒 دریافت کانفیگ امن":
-        await update.message.reply_text(
-            "⏳ در حال جستجو و انتخاب کانفیگ‌های جدید و سالم...",
+        status_msg = await update.message.reply_text(
+            "⏳ در حال انتخاب کانفیگ‌های جدید و تست اتصال...",
             reply_markup=kb,
         )
         healthy_configs = await get_fresh_configs(limit=2)
@@ -530,11 +550,10 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"{configs_block}\n\n"
             "💡 برای کپی کردن روی هر کد ضربه بزنید."
         )
-        await update.message.reply_text(
-            response_text,
-            reply_markup=kb,
-            parse_mode="Markdown",
-        )
+        try:
+            await status_msg.edit_text(response_text, parse_mode="Markdown")
+        except Exception:
+            await update.message.reply_text(response_text, reply_markup=kb)
 
     elif text == "📌 راهنما و کانال ما":
         handle = format_channel_handle(CHANNEL_ID)
@@ -542,17 +561,17 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             f"{channel_line}"
             "⏱ ارسال خودکار پست پروکسی همراه با متن و عکس غیرتکراری در کانال هر ۳ ساعت یک‌بار انجام می‌شود.\n"
-            f"🌐 تعداد منابع فعال جستجو: {len(PROXY_SOURCES)} منبع پروکسی و {len(CONFIG_SOURCES)} منبع کانفیگ.",
+            f"🌐 تعداد منابع جستجو: {len(PROXY_SOURCES)} منبع پروکسی و {len(CONFIG_SOURCES)} منبع کانفیگ.",
             reply_markup=kb,
         )
 
     elif text == "🔄 بروزرسانی فوری منابع" and is_admin(user.id):
-        await update.message.reply_text("🔄 در حال دریافت مجدد از تمام منابع...", reply_markup=kb)
+        await update.message.reply_text("🔄 در حال بروزرسانی منابع...", reply_markup=kb)
         await refresh_source_cache(force=True)
         await update.message.reply_text(
-            f"✅ منابع بروزرسانی شدند.\n"
-            f"• پروکسی‌های کش‌شده: {len(SOURCE_CACHE['proxies'])}\n"
-            f"• کانفیگ‌های کش‌شده: {len(SOURCE_CACHE['configs'])}",
+            f"✅ بروزرسانی انجام شد.\n"
+            f"• پروکسی‌های یکتا: {len(SOURCE_CACHE['proxies'])}\n"
+            f"• کانفیگ‌های یکتا: {len(SOURCE_CACHE['configs'])}",
             reply_markup=kb,
         )
 
@@ -562,17 +581,15 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if SOURCE_CACHE["last_updated"] > 0
             else -1
         )
-        age_text = f"{age_sec // 60} دقیقه قبل" if age_sec >= 0 else "هنوز بروزرسانی نشده"
+        age_text = f"{age_sec // 60} دقیقه قبل" if age_sec >= 0 else "هنوز انجام نشده"
         await update.message.reply_text(
-            "📊 *وضعیت مخزن و جلوگیری از تکرار*\n\n"
+            "📊 *وضعیت مخزن*\n\n"
             f"• منابع پروکسی: {len(PROXY_SOURCES)} (فعال: {SOURCE_CACHE['active_proxy_sources']})\n"
             f"• منابع کانفیگ: {len(CONFIG_SOURCES)} (فعال: {SOURCE_CACHE['active_config_sources']})\n"
-            f"• پروکسی‌های یکتا در کش: {len(SOURCE_CACHE['proxies'])}\n"
-            f"• کانفیگ‌های یکتا در کش: {len(SOURCE_CACHE['configs'])}\n"
-            f"• پروکسی‌های مصرف‌شده در چرخه فعلی: {len(SEEN_HISTORY['proxies'])}\n"
-            f"• کانفیگ‌های مصرف‌شده در چرخه فعلی: {len(SEEN_HISTORY['configs'])}\n"
-            f"• متن‌های مصرف‌شده در چرخه فعلی: {len(SEEN_HISTORY['quotes'])}\n"
-            f"• عکس‌های مصرف‌شده در چرخه فعلی: {len(SEEN_HISTORY['photos'])}\n"
+            f"• پروکسی در کش: {len(SOURCE_CACHE['proxies'])}\n"
+            f"• کانفیگ در کش: {len(SOURCE_CACHE['configs'])}\n"
+            f"• مصرف‌شده (پروکسی/کانفیگ/متن/عکس): "
+            f"{len(SEEN_HISTORY['proxies'])}/{len(SEEN_HISTORY['configs'])}/{len(SEEN_HISTORY['quotes'])}/{len(SEEN_HISTORY['photos'])}\n"
             f"• آخرین بروزرسانی: {age_text}",
             reply_markup=kb,
             parse_mode="Markdown",
@@ -581,7 +598,6 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def send_combined_channel_post(context: ContextTypes.DEFAULT_TYPE):
     if not CHANNEL_ID:
-        logging.warning("CHANNEL_ID تنظیم نشده است.")
         return
 
     bot = context.bot
@@ -611,32 +627,21 @@ async def send_combined_channel_post(context: ContextTypes.DEFAULT_TYPE):
                 disable_web_page_preview=True,
             )
     except Exception as e:
-        logging.error(f"خطا در ارسال پست ترکیبی به کانال: {e}")
-        if use_photo:
-            try:
-                await bot.send_message(
-                    chat_id=CHANNEL_ID,
-                    text=full_text,
-                    parse_mode="Markdown",
-                    disable_web_page_preview=True,
-                )
-            except Exception as fallback_err:
-                logging.error(f"خطا در ارسال جایگزین متنی به کانال: {fallback_err}")
+        logging.error(f"خطا در ارسال به کانال: {e}")
 
 
 def main():
     if not TOKEN:
         raise RuntimeError("متغیر محیطی TOKEN تنظیم نشده است!")
 
-    server_thread = threading.Thread(target=start_server, daemon=True)
-    server_thread.start()
+    flask_thread = threading.Thread(target=run_flask_server, daemon=True)
+    flask_thread.start()
 
     application = ApplicationBuilder().token(TOKEN).build()
 
     if application.job_queue is None:
         raise RuntimeError(
-            "JobQueue در دسترس نیست. مطمئن شوید در requirements.txt عبارت "
-            "python-telegram-bot[job-queue] قرار دارد."
+            "JobQueue در دسترس نیست. در requirements.txt از python-telegram-bot[job-queue]>=21.0 استفاده کنید."
         )
 
     application.add_handler(CommandHandler("start", start))
@@ -645,10 +650,10 @@ def main():
     )
 
     job_queue = application.job_queue
-    job_queue.run_repeating(background_cache_updater, interval=1800, first=15)
-    job_queue.run_repeating(send_combined_channel_post, interval=10800, first=45)
+    job_queue.run_repeating(background_cache_updater, interval=1800, first=10)
+    job_queue.run_repeating(send_combined_channel_post, interval=10800, first=30)
 
-    logging.info("ربات در حال شروع polling است...")
+    logging.info("ربات آماده است و polling آغاز شد.")
     application.run_polling(drop_pending_updates=True)
 
 
@@ -656,5 +661,5 @@ if __name__ == "__main__":
     try:
         main()
     except Exception:
-        logging.error("خطای بحرانی در اجرای ربات:\n%s", traceback.format_exc())
+        logging.error("خطای بحرانی:\n%s", traceback.format_exc())
         raise
