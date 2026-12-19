@@ -471,6 +471,12 @@ async def get_fresh_configs(limit: int) -> list[str]:
     return await pick_unique_healthy_items("configs", pool, limit=limit)
 
 
+async def log_any_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id if update.effective_user else "unknown"
+    msg_text = update.message.text if (update.message and update.message.text) else "<non-text>"
+    logging.info(f"آپدیت دریافت شد | user={user_id} | text={msg_text}")
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.effective_user:
         return
@@ -630,6 +636,14 @@ async def send_combined_channel_post(context: ContextTypes.DEFAULT_TYPE):
         logging.error(f"خطا در ارسال به کانال: {e}")
 
 
+async def post_init(application):
+    try:
+        await application.bot.delete_webhook(drop_pending_updates=True)
+        logging.info("Webhook بررسی و پاکسازی شد.")
+    except Exception as e:
+        logging.warning(f"خطا در حذف Webhook: {e}")
+
+
 def main():
     if not TOKEN:
         raise RuntimeError("متغیر محیطی TOKEN تنظیم نشده است!")
@@ -637,13 +651,19 @@ def main():
     flask_thread = threading.Thread(target=run_flask_server, daemon=True)
     flask_thread.start()
 
-    application = ApplicationBuilder().token(TOKEN).build()
+    application = (
+        ApplicationBuilder()
+        .token(TOKEN)
+        .post_init(post_init)
+        .build()
+    )
 
     if application.job_queue is None:
         raise RuntimeError(
             "JobQueue در دسترس نیست. در requirements.txt از python-telegram-bot[job-queue]>=21.0 استفاده کنید."
         )
 
+    application.add_handler(MessageHandler(filters.ALL, log_any_update), group=-1)
     application.add_handler(CommandHandler("start", start))
     application.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, handle_buttons)
