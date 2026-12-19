@@ -25,8 +25,8 @@ logging.basicConfig(
     level=logging.INFO,
 )
 
-TOKEN = os.environ.get("TOKEN")
-CHANNEL_ID = os.environ.get("CHANNEL_ID", "")
+TOKEN = (os.environ.get("TOKEN") or "").strip()
+CHANNEL_ID = (os.environ.get("CHANNEL_ID") or "").strip()
 PORT = int(os.environ.get("PORT", 10000))
 
 ENV_ADMIN_IDS = os.environ.get("ADMIN_IDS", "")
@@ -53,11 +53,7 @@ DEFAULT_CONFIG_SOURCES = [
     "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/vmess.txt",
     "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/trojan.txt",
     "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/ss.txt",
-    "https://raw.githubusercontent.com/Epodonios/v2ray-configs/main/Splitted-By-Protocol/vless.txt",
-    "https://raw.githubusercontent.com/Epodonios/v2ray-configs/main/Splitted-By-Protocol/trojan.txt",
     "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/sub/sub_merge.txt",
-    "https://raw.githubusercontent.com/peasftw/v2ray-configs/main/vless.txt",
-    "https://raw.githubusercontent.com/mheidari98/.your-freedom-config/main/config.txt",
     "https://raw.githubusercontent.com/ALIILAPRO/v2rayNG-Config/main/sub.txt",
 ]
 
@@ -106,7 +102,7 @@ def format_channel_handle(channel_id: str) -> str:
     return value if value.startswith("@") else f"@{value}"
 
 
-def fetch_url_text_sync(url: str, timeout: float = 9.0) -> str:
+def fetch_url_text_sync(url: str, timeout: float = 8.0) -> str:
     req = urllib.request.Request(
         url,
         headers={
@@ -174,7 +170,7 @@ async def fetch_pool_from_sources(sources: list[str], kind: str) -> tuple[list[s
 
     for url in sources:
         try:
-            text = await asyncio.to_thread(fetch_url_text_sync, url, 9.0)
+            text = await asyncio.to_thread(fetch_url_text_sync, url, 8.0)
             items = (
                 extract_proxies_from_text(text)
                 if kind == "proxy"
@@ -185,7 +181,7 @@ async def fetch_pool_from_sources(sources: list[str], kind: str) -> tuple[list[s
                 collected.extend(items)
             logging.info(f"منبع [{kind}] {url}: {len(items)} مورد استخراج شد.")
         except Exception as e:
-            logging.warning(f"خطا در دریافت از منبع {url}: {e}")
+            logging.debug(f"نادیده گرفتن منبع ناموفق {url}: {e}")
 
     unique_items = list(dict.fromkeys(collected))
     return unique_items, active_sources
@@ -229,7 +225,7 @@ def extract_host_port(entry: str) -> tuple[str | None, int | None]:
     return None, None
 
 
-def tcp_check_sync(host: str, port: int, timeout: float = 1.6) -> bool:
+def tcp_check_sync(host: str, port: int, timeout: float = 1.5) -> bool:
     try:
         with socket.create_connection((host, port), timeout=timeout):
             return True
@@ -327,7 +323,6 @@ SOURCE_CACHE = {
 CACHE_LOCK = asyncio.Lock()
 CACHE_TTL_SECONDS = 1800
 
-# حافظه برای جلوگیری از تکرار پروکسی، کانفیگ، متن و عکس
 SEEN_HISTORY: dict[str, list[str]] = {
     "proxies": [],
     "configs": [],
@@ -344,7 +339,6 @@ async def pick_unique_item(bucket: str, pool: list[str]) -> str | None:
         seen = SEEN_HISTORY.setdefault(bucket, [])
         unseen = [item for item in pool if item not in seen]
         if not unseen:
-            # همه گزینه‌های این مخزن استفاده شده‌اند؛ ریست چرخه برای شروع دور جدید
             seen.clear()
             unseen = pool[:]
         chosen = random.choice(unseen)
@@ -356,7 +350,7 @@ async def pick_unique_healthy_items(
     bucket: str,
     pool: list[str],
     limit: int,
-    max_checks: int = 100,
+    max_checks: int = 80,
     concurrency: int = 20,
 ) -> list[str]:
     if not pool:
@@ -386,7 +380,7 @@ async def pick_unique_healthy_items(
         async with semaphore:
             if stop_event.is_set():
                 return
-            ok = await asyncio.to_thread(tcp_check_sync, host, port, 1.6)
+            ok = await asyncio.to_thread(tcp_check_sync, host, port, 1.5)
             if ok and not stop_event.is_set():
                 healthy.append(candidate)
                 if len(healthy) >= limit:
@@ -429,7 +423,10 @@ async def refresh_source_cache(force: bool = False):
 
 
 async def background_cache_updater(context: ContextTypes.DEFAULT_TYPE):
-    await refresh_source_cache(force=True)
+    try:
+        await refresh_source_cache(force=True)
+    except Exception as e:
+        logging.error(f"خطا در به‌روزرسانی پس‌زمینه منابع: {e}")
 
 
 def build_user_keyboard(user_id: int) -> ReplyKeyboardMarkup:
@@ -454,13 +451,15 @@ async def is_user_subscribed(bot, user_id: int) -> bool:
 
 
 async def get_fresh_proxies(fallback_list: list[str], limit: int) -> list[str]:
-    await refresh_source_cache(force=False)
+    if not SOURCE_CACHE["proxies"]:
+        await refresh_source_cache(force=False)
     pool = SOURCE_CACHE["proxies"] or fallback_list
     return await pick_unique_healthy_items("proxies", pool, limit=limit)
 
 
 async def get_fresh_configs(limit: int) -> list[str]:
-    await refresh_source_cache(force=False)
+    if not SOURCE_CACHE["configs"]:
+        await refresh_source_cache(force=False)
     pool = SOURCE_CACHE["configs"] or CONFIG_LIST
     return await pick_unique_healthy_items("configs", pool, limit=limit)
 
@@ -646,10 +645,11 @@ def main():
     )
 
     job_queue = application.job_queue
-    job_queue.run_repeating(background_cache_updater, interval=1800, first=5)
-    job_queue.run_repeating(send_combined_channel_post, interval=10800, first=20)
+    job_queue.run_repeating(background_cache_updater, interval=1800, first=15)
+    job_queue.run_repeating(send_combined_channel_post, interval=10800, first=45)
 
-    application.run_polling()
+    logging.info("ربات در حال شروع polling است...")
+    application.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
