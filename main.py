@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import json
 import logging
 import os
 import random
@@ -642,6 +643,18 @@ async def post_init(application):
         logging.info("Webhook بررسی و پاکسازی شد.")
     except Exception as e:
         logging.warning(f"خطا در حذف Webhook: {e}")
+
+    def check_direct_updates():
+        url = f"https://api.telegram.org/bot{TOKEN}/getUpdates?timeout=5"
+        try:
+            with urllib.request.urlopen(url, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                count = len(data.get("result", []))
+                logging.info(f"تست مستقیم getUpdates: ok={data.get('ok')} | count={count}")
+        except Exception as e:
+            logging.error(f"خطا در تست مستقیم getUpdates: {e}")
+
+    await asyncio.to_thread(check_direct_updates)
 
 
 def main():
