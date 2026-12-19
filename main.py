@@ -2,8 +2,10 @@ import asyncio
 import logging
 import os
 import random
+import re
 import socket
 import threading
+import urllib.request
 from urllib.parse import quote, urlparse
 from flask import Flask
 from telegram import ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
@@ -24,11 +26,33 @@ TOKEN = os.environ.get("TOKEN")
 CHANNEL_ID = os.environ.get("CHANNEL_ID", "")
 PORT = int(os.environ.get("PORT", 10000))
 
-# اختیاری: لیست‌های واقعی را می‌توان از Environment Variables رندر هم داد
+# بازه ارسال به کانال: هر ۳ ساعت یک‌بار (۱۰۸۰۰ ثانیه)
+CHANNEL_POST_INTERVAL_SECONDS = 3 * 60 * 60
+
+# لیست‌های دستی/پشتیبان (در صورت نیاز از Environment Variables رندر)
 ENV_BOT_PROXIES = os.environ.get("BOT_PROXIES", "")
 ENV_CHANNEL_PROXIES = os.environ.get("CHANNEL_PROXIES", "")
 ENV_CONFIGS = os.environ.get("CONFIGS", "")
 ENV_PHOTO_URLS = os.environ.get("PHOTO_URLS", "")
+
+# منابع آنلاین برای جستجوی خودکار پروکسی و کانفیگ (با کاما یا خط جدید جدا کنید)
+ENV_PROXY_SOURCES = os.environ.get("PROXY_SOURCES", "")
+ENV_CONFIG_SOURCES = os.environ.get("CONFIG_SOURCES", "")
+
+DEFAULT_PROXY_SOURCES = [
+    "https://raw.githubusercontent.com/SoliSpirit/mtproto/master/all_proxies.txt",
+    "https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt",
+    "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt",
+    "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt",
+]
+
+DEFAULT_CONFIG_SOURCES = [
+    "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/vless.txt",
+    "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/vmess.txt",
+    "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/trojan.txt",
+    "https://raw.githubusercontent.com/Epodonios/v2ray-configs/main/Splitted-By-Protocol/vless.txt",
+    "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/sub/sub_merge.txt",
+]
 
 app = Flask(__name__)
 
@@ -56,6 +80,61 @@ def format_channel_handle(channel_id: str) -> str:
     if value.startswith("-100"):
         return value
     return value if value.startswith("@") else f"@{value}"
+
+
+def fetch_url_text_sync(url: str, timeout: float = 8.0) -> str:
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; ProxyBot/1.0)"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="ignore")
+
+
+def extract_proxies_from_text(raw_text: str) -> list[str]:
+    found = []
+    for match in re.findall(
+        r"(?:https://t\.me/(?:proxy|socks)\?[^\s\"'<>]+|tg://(?:proxy|socks)\?[^\s\"'<>]+)",
+        raw_text,
+    ):
+        found.append(match.strip())
+
+    for line in raw_text.splitlines():
+        clean = line.strip()
+        if not clean or clean.startswith("#"):
+            continue
+        if re.match(
+            r"^(?:socks[45]?://)?(?:[^@\s]+@)?(?:\d{1,3}\.){3}\d{1,3}:\d{2,5}$",
+            clean,
+        ):
+            found.append(clean)
+    return found
+
+
+def extract_configs_from_text(raw_text: str) -> list[str]:
+    found = []
+    for line in raw_text.splitlines():
+        clean = line.strip()
+        if clean.startswith(("vless://", "vmess://", "trojan://", "ss://")):
+            found.append(clean)
+    return found
+
+
+async def fetch_pool_from_sources(sources: list[str], kind: str) -> list[str]:
+    collected = []
+    for url in sources:
+        try:
+            text = await asyncio.to_thread(fetch_url_text_sync, url, 8.0)
+            if kind == "proxy":
+                items = extract_proxies_from_text(text)
+            else:
+                items = extract_configs_from_text(text)
+            collected.extend(items)
+            logging.info(f"منبع {url}: {len(items)} مورد دریافت شد.")
+        except Exception as e:
+            logging.warning(f"خطا در دریافت از منبع {url}: {e}")
+
+    return list(dict.fromkeys(collected))
 
 
 def extract_host_port(entry: str) -> tuple[str | None, int | None]:
@@ -104,22 +183,25 @@ def tcp_check_sync(host: str, port: int, timeout: float = 2.0) -> bool:
         return False
 
 
-async def filter_healthy_items(items: list[str], limit: int) -> list[str]:
+async def filter_healthy_items(
+    items: list[str], limit: int, max_checks: int = 40
+) -> list[str]:
     shuffled = items[:]
     random.shuffle(shuffled)
+    candidates = shuffled[:max_checks]
     healthy = []
 
-    for item in shuffled:
+    for item in candidates:
         host, port = extract_host_port(item)
         if not host or not port:
             continue
-        is_ok = await asyncio.to_thread(tcp_check_sync, host, port, 2.0)
+        is_ok = await asyncio.to_thread(tcp_check_sync, host, port, 1.8)
         if is_ok:
             healthy.append(item)
             if len(healthy) >= limit:
                 break
 
-    return healthy if healthy else shuffled[:limit]
+    return healthy if healthy else candidates[:limit]
 
 
 def build_proxy_link(proxy_entry: str) -> str:
@@ -157,7 +239,9 @@ def build_proxy_link(proxy_entry: str) -> str:
     return raw
 
 
-def format_clickable_proxies(proxies: list[str], label: str = "پروکسی | پروکسی") -> str:
+def format_clickable_proxies(
+    proxies: list[str], label: str = "پروکسی | پروکسی"
+) -> str:
     lines = []
     for p in proxies:
         link = build_proxy_link(p)
@@ -171,25 +255,19 @@ def format_clickable_proxies(proxies: list[str], label: str = "پروکسی | پ
 BOT_PROXIES = parse_env_items(ENV_BOT_PROXIES) or [
     "192.168.1.11:1080",
     "192.168.1.12:1080",
-    "192.168.1.13:1080",
-    "192.168.1.14:1080",
-    "192.168.1.15:1080",
-    "192.168.1.16:1080",
 ]
 
 CHANNEL_PROXIES = parse_env_items(ENV_CHANNEL_PROXIES) or [
     "192.168.1.21:1080",
     "192.168.1.22:1080",
-    "192.168.1.23:1080",
-    "192.168.1.24:1080",
-    "192.168.1.25:1080",
-    "192.168.1.26:1080",
-    "192.168.1.27:1080",
 ]
 
 CONFIG_LIST = parse_env_items(ENV_CONFIGS) or [
     "vless://uuid@ip:port?security=reality&sni=google.com&fp=chrome&type=grpc&serviceName=grpc#Config1",
 ]
+
+PROXY_SOURCES = parse_env_items(ENV_PROXY_SOURCES) or DEFAULT_PROXY_SOURCES
+CONFIG_SOURCES = parse_env_items(ENV_CONFIG_SOURCES) or DEFAULT_CONFIG_SOURCES
 
 QUOTES = [
     "یخی عاشق شد، اما برکه کم‌آب\nو ماهی در تقلا بود و بی‌تاب\nبه لبخندی تنش را کرد قربان\nکه ماهی جان بگیرد از همین آب",
@@ -225,148 +303,13 @@ async def is_user_subscribed(bot, user_id: int) -> bool:
         return False
 
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    bot = context.bot
-
-    if not await is_user_subscribed(bot, user.id):
-        handle = format_channel_handle(CHANNEL_ID)
-        channel_hint = f"\nکانال ما: {handle}" if handle.startswith("@") else ""
-        await update.message.reply_text(
-            f"⚠️ برای استفاده از ربات، ابتدا باید در کانال ما عضو شوید.{channel_hint}\n"
-            "پس از عضویت، مجدداً /start را بفرستید.",
-            reply_markup=ReplyKeyboardRemove(),
-        )
-        return
-
-    await update.message.reply_text(
-        "سلام! خوش آمدید.\n"
-        "عضویت شما تأیید شد. از دکمه‌های زیر در پایین صفحه استفاده کنید:",
-        reply_markup=MAIN_KEYBOARD,
-    )
+async def get_fresh_proxies(fallback_list: list[str], limit: int) -> list[str]:
+    online_pool = await fetch_pool_from_sources(PROXY_SOURCES, "proxy")
+    pool = online_pool if online_pool else fallback_list
+    return await filter_healthy_items(pool, limit=limit)
 
 
-async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = update.message.text
-    user = update.effective_user
-    bot = context.bot
-
-    if not await is_user_subscribed(bot, user.id):
-        await update.message.reply_text(
-            "⛔ ابتدا باید در کانال عضو شوید. سپس /start را بزنید.",
-            reply_markup=ReplyKeyboardRemove(),
-        )
-        return
-
-    if text == "⚡ دریافت پروکسی اختصاصی":
-        await update.message.reply_text(
-            "⏳ در حال تست و انتخاب پروکسی‌های سالم...",
-            reply_markup=MAIN_KEYBOARD,
-        )
-        selected_proxies = await filter_healthy_items(BOT_PROXIES, limit=4)
-        quote = random.choice(QUOTES)
-        proxies_block = format_clickable_proxies(selected_proxies)
-        handle = format_channel_handle(CHANNEL_ID)
-        footer = f"\n\n🔥 {handle}" if handle.startswith("@") else ""
-
-        response_text = f"{quote}\n\n{proxies_block}{footer}"
-        await update.message.reply_text(
-            response_text,
-            reply_markup=MAIN_KEYBOARD,
-            parse_mode="Markdown",
-            disable_web_page_preview=True,
-        )
-
-    elif text == "🔒 دریافت کانفیگ امن":
-        healthy_configs = await filter_healthy_items(CONFIG_LIST, limit=1)
-        chosen_config = healthy_configs[0] if healthy_configs else random.choice(CONFIG_LIST)
-        response_text = (
-            "🔒 *کانفیگ اختصاصی شما*\n\n"
-            f"`{chosen_config}`\n\n"
-            "💡 برای کپی کردن روی کد ضربه بزنید."
-        )
-        await update.message.reply_text(
-            response_text,
-            reply_markup=MAIN_KEYBOARD,
-            parse_mode="Markdown",
-        )
-
-    elif text == "📌 راهنما و کانال ما":
-        handle = format_channel_handle(CHANNEL_ID)
-        channel_line = f"📢 کانال رسمی: {handle}\n" if handle.startswith("@") else ""
-        await update.message.reply_text(
-            f"{channel_line}"
-            "⏱ ارسال خودکار پست پروکسی همراه با متن و عکس تصادفی در کانال هر ۳ ساعت یک‌بار انجام می‌شود.\n"
-            "برای دریافت پروکسی یا کانفیگ مستقیم از دکمه‌های پایین استفاده کنید.",
-            reply_markup=MAIN_KEYBOARD,
-        )
-
-
-async def send_combined_channel_post(context: ContextTypes.DEFAULT_TYPE):
-    if not CHANNEL_ID:
-        logging.warning("CHANNEL_ID تنظیم نشده است.")
-        return
-
-    bot = context.bot
-    selected_proxies = await filter_healthy_items(CHANNEL_PROXIES, limit=5)
-    quote = random.choice(QUOTES)
-    proxies_block = format_clickable_proxies(selected_proxies)
-    handle = format_channel_handle(CHANNEL_ID)
-    footer = f"\n\n🔥 {handle}" if handle.startswith("@") else ""
-
-    full_text = f"{quote}\n\n{proxies_block}{footer}"
-    use_photo = bool(PHOTO_URLS) and random.choice([True, False])
-
-    try:
-        # محدودیت کپشن عکس در تلگرام ۱۰۲۴ کاراکتر است
-        if use_photo and len(full_text) <= 1024:
-            photo_url = random.choice(PHOTO_URLS)
-            await bot.send_photo(
-                chat_id=CHANNEL_ID,
-                photo=photo_url,
-                caption=full_text,
-                parse_mode="Markdown",
-            )
-        else:
-            await bot.send_message(
-                chat_id=CHANNEL_ID,
-                text=full_text,
-                parse_mode="Markdown",
-                disable_web_page_preview=True,
-            )
-    except Exception as e:
-        logging.error(f"خطا در ارسال پست ترکیبی به کانال: {e}")
-        # اگر ارسال با عکس خطا داد، تلاش برای ارسال به‌صورت متن ساده/مارک‌داون
-        if use_photo:
-            try:
-                await bot.send_message(
-                    chat_id=CHANNEL_ID,
-                    text=full_text,
-                    parse_mode="Markdown",
-                    disable_web_page_preview=True,
-                )
-            except Exception as fallback_err:
-                logging.error(f"خطا در ارسال جایگزین متنی به کانال: {fallback_err}")
-
-
-def main():
-    server_thread = threading.Thread(target=start_server)
-    server_thread.daemon = True
-    server_thread.start()
-
-    application = ApplicationBuilder().token(TOKEN).build()
-
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(
-        MessageHandler(filters.TEXT & ~filters.COMMAND, handle_buttons)
-    )
-
-    job_queue = application.job_queue
-    # ارسال ترکیبی (متن تصادفی + پروکسی‌های تست‌شده + عکس تصادفی) هر ۳ ساعت (۱۰۸۰۰ ثانیه)
-    job_queue.run_repeating(send_combined_channel_post, interval=10800, first=10)
-
-    application.run_polling()
-
-
-if __name__ == "__main__":
-    main()
+async def get_fresh_configs(limit: int) -> list[str]:
+    online_pool = await fetch_pool_from_sources(CONFIG_SOURCES, "config")
+    pool = online_pool if online_pool else CONFIG_LIST
+    
