@@ -21,7 +21,6 @@ from telegram.ext import (
     filters,
 )
 
-# تنظیم لاگ خوانا و کاهش لاگ‌های اضافه کتابخانه‌های جانبی
 logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s",
     level=logging.INFO,
@@ -32,6 +31,11 @@ logging.getLogger("werkzeug").setLevel(logging.ERROR)
 TOKEN = (os.environ.get("TOKEN") or "").strip()
 CHANNEL_ID = (os.environ.get("CHANNEL_ID") or "").strip()
 PORT = int(os.environ.get("PORT", 10000))
+KEEPALIVE_URL = (
+    os.environ.get("KEEPALIVE_URL")
+    or os.environ.get("RENDER_EXTERNAL_URL")
+    or "https://proxy-un8e.onrender.com"
+).strip()
 
 ENV_ADMIN_IDS = os.environ.get("ADMIN_IDS", "")
 ENV_BOT_PROXIES = os.environ.get("BOT_PROXIES", "")
@@ -106,7 +110,7 @@ def format_channel_handle(channel_id: str) -> str:
     return value if value.startswith("@") else f"@{value}"
 
 
-def fetch_url_text_sync(url: str, timeout: float = 7.0) -> str:
+def fetch_url_text_sync(url: str, timeout: float = 5.0) -> str:
     req = urllib.request.Request(
         url,
         headers={
@@ -174,7 +178,10 @@ async def fetch_pool_from_sources(sources: list[str], kind: str) -> tuple[list[s
 
     for url in sources:
         try:
-            text = await asyncio.to_thread(fetch_url_text_sync, url, 7.0)
+            text = await asyncio.wait_for(
+                asyncio.to_thread(fetch_url_text_sync, url, 4.5),
+                timeout=6.0,
+            )
             items = (
                 extract_proxies_from_text(text)
                 if kind == "proxy"
@@ -228,7 +235,7 @@ def extract_host_port(entry: str) -> tuple[str | None, int | None]:
     return None, None
 
 
-def tcp_check_sync(host: str, port: int, timeout: float = 1.4) -> bool:
+def tcp_check_sync(host: str, port: int, timeout: float = 1.0) -> bool:
     try:
         with socket.create_connection((host, port), timeout=timeout):
             return True
@@ -355,8 +362,8 @@ async def pick_unique_healthy_items(
     bucket: str,
     pool: list[str],
     limit: int,
-    max_checks: int = 70,
-    concurrency: int = 20,
+    max_checks: int = 35,
+    concurrency: int = 15,
 ) -> list[str]:
     if not pool:
         return []
@@ -385,14 +392,26 @@ async def pick_unique_healthy_items(
         async with semaphore:
             if stop_event.is_set():
                 return
-            ok = await asyncio.to_thread(tcp_check_sync, host, port, 1.4)
+            try:
+                ok = await asyncio.wait_for(
+                    asyncio.to_thread(tcp_check_sync, host, port, 1.0),
+                    timeout=1.5,
+                )
+            except Exception:
+                ok = False
             if ok and not stop_event.is_set():
                 healthy.append(candidate)
                 if len(healthy) >= limit:
                     stop_event.set()
 
     tasks = [asyncio.create_task(worker(c)) for c in candidates]
-    await asyncio.gather(*tasks, return_exceptions=True)
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(*tasks, return_exceptions=True),
+            timeout=6.0,
+        )
+    except Exception:
+        pass
 
     chosen_list = healthy[:limit] if healthy else candidates[:limit]
 
@@ -437,6 +456,23 @@ async def background_cache_updater(context: ContextTypes.DEFAULT_TYPE):
         logging.error(f"خطا در به‌روزرسانی پس‌زمینه: {e}")
 
 
+async def keepalive_pinger(context: ContextTypes.DEFAULT_TYPE):
+    if not KEEPALIVE_URL:
+        return
+
+    def ping_sync():
+        target = KEEPALIVE_URL.rstrip("/") + "/"
+        req = urllib.request.Request(target, headers={"User-Agent": "Render-KeepAlive/1.0"})
+        with urllib.request.urlopen(req, timeout=6.0) as resp:
+            return resp.status
+
+    try:
+        status = await asyncio.to_thread(ping_sync)
+        logging.info(f"KeepAlive ping موفق | status={status}")
+    except Exception as e:
+        logging.warning(f"KeepAlive ping ناموفق بود: {e}")
+
+
 def build_user_keyboard(user_id: int) -> ReplyKeyboardMarkup:
     rows = [
         ["⚡ دریافت پروکسی اختصاصی", "🔒 دریافت کانفیگ امن"],
@@ -451,7 +487,10 @@ async def is_user_subscribed(bot, user_id: int) -> bool:
     if not CHANNEL_ID:
         return True
     try:
-        member = await bot.get_chat_member(chat_id=CHANNEL_ID, user_id=user_id)
+        member = await asyncio.wait_for(
+            bot.get_chat_member(chat_id=CHANNEL_ID, user_id=user_id),
+            timeout=5.0,
+        )
         return member.status in ["member", "administrator", "creator"]
     except Exception as e:
         logging.warning(f"بررسی عضویت ناموفق بود (اجازه دسترسی موقت): {e}")
@@ -683,6 +722,7 @@ def main():
     )
 
     job_queue = application.job_queue
+    job_queue.run_repeating(keepalive_pinger, interval=300, first=20)
     job_queue.run_repeating(background_cache_updater, interval=1800, first=10)
     job_queue.run_repeating(send_combined_channel_post, interval=10800, first=30)
 
